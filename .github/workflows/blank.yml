@@ -54,7 +54,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Auto-fix ZIP config for safe APK build
+      - name: Auto-fix ZIP config & duplicate App.tsx blocks
         working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           if [ ! -f "capacitor.config.json" ]; then
@@ -81,25 +81,65 @@ jobs:
             rm -f capacitor.config.ts
           fi
 
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            pkg.dependencies = pkg.dependencies || {};
-            pkg.devDependencies = pkg.devDependencies || {};
-            if (String(pkg.dependencies["@capacitor/core"] || "").match(/^\^?9\./)) {
-              pkg.dependencies["@capacitor/core"] = "7.6.11";
+          node <<'NODE_EOF'
+          const fs = require('fs');
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          pkg.dependencies = pkg.dependencies || {};
+          pkg.devDependencies = pkg.devDependencies || {};
+          if (String(pkg.dependencies['@capacitor/core'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/core'] = '7.6.11';
+          }
+          if (String(pkg.dependencies['@capacitor/android'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/android'] = '7.6.11';
+          }
+          if (String(pkg.dependencies['@capacitor/cli'] || '').match(/^\^?9\./)) {
+            pkg.dependencies['@capacitor/cli'] = '7.6.11';
+          }
+          if (String(pkg.devDependencies['esbuild'] || '').match(/^\^?0\.25\./)) {
+            pkg.devDependencies['esbuild'] = '^0.28.0';
+          }
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+
+          if (fs.existsSync('src/App.tsx')) {
+            let text = fs.readFileSync('src/App.tsx', 'utf8').replace(/\r\n/g, '\n');
+            let changed = false;
+
+            const dedupeBlock = (startMarker, endMarker) => {
+              const firstStart = text.indexOf(startMarker);
+              if (firstStart === -1) return;
+              const secondStart = text.indexOf(startMarker, firstStart + startMarker.length);
+              if (secondStart === -1) return;
+              const secondEnd = text.indexOf(endMarker, secondStart);
+              if (secondEnd === -1) return;
+              const cutEnd = secondEnd + endMarker.length;
+              text = text.slice(0, secondStart) + text.slice(cutEnd);
+              changed = true;
+              console.log('Removed duplicate block starting with:', startMarker.trim());
+            };
+
+            dedupeBlock(
+              '  // Mobile permissions onboarding & live status',
+              '  const notifiedMatchesRef = useRef<Set<string>>(new Set());',
+            );
+            dedupeBlock(
+              '  const [permissionsOpen, setPermissionsOpen] = useState(false);',
+              '  const notifiedMatchesRef = useRef<Set<string>>(new Set());',
+            );
+            dedupeBlock(
+              '  // Build dual-source Firebase request & SIM SMS pools for live matching',
+              '      onScanInbox={() => void scanSimInbox()}\n    />\n  );',
+            );
+            dedupeBlock(
+              '  const firebaseMatchCandidates = useMemo<AutoMatchFirebaseCandidate[]>(() => {',
+              '      onScanInbox={() => void scanSimInbox()}\n    />\n  );',
+            );
+
+            if (changed) {
+              fs.writeFileSync('src/App.tsx', text);
             }
-            if (String(pkg.dependencies["@capacitor/android"] || "").match(/^\^?9\./)) {
-              pkg.dependencies["@capacitor/android"] = "7.6.11";
-            }
-            if (String(pkg.dependencies["@capacitor/cli"] || "").match(/^\^?9\./)) {
-              pkg.dependencies["@capacitor/cli"] = "7.6.11";
-            }
-            if (String(pkg.devDependencies["esbuild"] || "").match(/^\^?0\.25\./)) {
-              pkg.devDependencies["esbuild"] = "^0.28.0";
-            }
-            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
-          '
+          }
+          NODE_EOF
 
           if [ -f "android/app/build.gradle" ]; then
             sed -i 's/VERSION_17/VERSION_21/g' android/app/build.gradle
