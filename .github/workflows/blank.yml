@@ -7,59 +7,161 @@ on:
 
 jobs:
   build-android-apk:
-    name: Build Web App & Android APK
+    name: Build APK from Repo or ZIP
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Locate or extract project ZIP (find package.json)
+        id: locate
+        run: |
+          if [ -f "package.json" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            echo "Found package.json at repository root."
+            exit 0
+          fi
+
+          FOUND="$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' | head -n 1)"
+          if [ -n "$FOUND" ]; then
+            DIR="$(dirname "$FOUND")"
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "Found package.json in subfolder: $DIR"
+            exit 0
+          fi
+
+          ZIP_FILE="$(find . -maxdepth 2 -iname '*.zip' -not -path '*/.git/*' | head -n 1)"
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting ZIP file: $ZIP_FILE"
+            mkdir -p _extracted_app
+            unzip -q -o "$ZIP_FILE" -d _extracted_app
+            FOUND="$(find _extracted_app -maxdepth 4 -name package.json -not -path '*/node_modules/*' | head -n 1)"
+            if [ -n "$FOUND" ]; then
+              DIR="$(dirname "$FOUND")"
+              echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+              echo "Found package.json inside ZIP at: $DIR"
+              exit 0
+            fi
+          fi
+
+          echo "::error::Could not find package.json (nor a project .zip containing package.json). Please upload your project files or ZIP file to this GitHub repository."
+          ls -la
+          exit 1
+
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
+      - name: Auto-fix ZIP config for safe APK build
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          if [ ! -f "capacitor.config.json" ]; then
+            cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.payverify.admin",
+            "appName": "SUPER X Admin",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https",
+              "cleartext": false
+            },
+            "android": {
+              "allowMixedContent": false,
+              "webContentsDebuggingEnabled": false
+            },
+            "plugins": {
+              "SmsMonitor": {
+                "retentionPolicy": "HASH_AND_PARSED_ONLY"
+              }
+            }
+          }
+          EOF
+            rm -f capacitor.config.ts
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.dependencies = pkg.dependencies || {};
+            pkg.devDependencies = pkg.devDependencies || {};
+            if (String(pkg.dependencies["@capacitor/core"] || "").match(/^\^?9\./)) {
+              pkg.dependencies["@capacitor/core"] = "7.6.11";
+            }
+            if (String(pkg.dependencies["@capacitor/android"] || "").match(/^\^?9\./)) {
+              pkg.dependencies["@capacitor/android"] = "7.6.11";
+            }
+            if (String(pkg.dependencies["@capacitor/cli"] || "").match(/^\^?9\./)) {
+              pkg.dependencies["@capacitor/cli"] = "7.6.11";
+            }
+            if (String(pkg.devDependencies["esbuild"] || "").match(/^\^?0\.25\./)) {
+              pkg.devDependencies["esbuild"] = "^0.28.0";
+            }
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+          if [ -f "android/app/build.gradle" ]; then
+            sed -i 's/VERSION_17/VERSION_21/g' android/app/build.gradle
+          fi
+
+          if [ -f "android/app/proguard-rules.pro" ]; then
+            for CLS in SmsMonitorPlugin PaymentSmsReceiver PaymentMonitorForegroundService BootCompletedReceiver AdminNotificationHelper SyncQueueManager; do
+              grep -q "$CLS" android/app/proguard-rules.pro || echo "-keep class com.payverify.admin.$CLS { *; }" >> android/app/proguard-rules.pro
+            done
+          fi
+
       - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
       - name: Run TypeScript type check
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npm run lint
 
       - name: Run core payment engine unit tests
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npm test
 
       - name: Build production web application
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npm run build
 
-      - name: Set up Java 17 (Temurin)
+      - name: Set up Java 21 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Set up Gradle
+      - name: Install Android SDK 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: '8.11.1'
 
       - name: Synchronize Capacitor Android assets
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npx cap sync android
 
       - name: Build Debug APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon
+        working-directory: ${{ steps.locate.outputs.dir }}/android
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: superx-admin-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.locate.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
