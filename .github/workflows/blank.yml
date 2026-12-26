@@ -61,13 +61,14 @@ jobs:
             cat > capacitor.config.json <<'EOF'
           {
             "appId": "com.payverify.admin",
-            "appName": "SUPER X Admin",
+            "appName": "SUPER X Admin Panel",
             "webDir": "dist",
             "server": {
               "androidScheme": "https",
               "cleartext": false
             },
             "android": {
+              "backgroundColor": "#0B1528",
               "allowMixedContent": false,
               "webContentsDebuggingEnabled": false
             },
@@ -78,12 +79,16 @@ jobs:
             }
           }
           EOF
-            rm -f capacitor.config.ts
+            rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
           fi
+          # Always remove legacy capacitor.config.ts so Capacitor CLI reads capacitor.config.json
+          # (prevents TypeScript 7 "reading 'CommonJS'" crash when old .ts file lingers in repo)
+          rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
 
           node <<'NODE_EOF'
           const fs = require('fs');
 
+          // 1. Align package.json for Node 22 / Capacitor 7 / esbuild 0.28
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           pkg.dependencies = pkg.dependencies || {};
           pkg.devDependencies = pkg.devDependencies || {};
@@ -101,6 +106,7 @@ jobs:
           }
           fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
 
+          // 2. Remove accidental duplicated state/autoMatch blocks in src/App.tsx if present
           if (fs.existsSync('src/App.tsx')) {
             let text = fs.readFileSync('src/App.tsx', 'utf8').replace(/\r\n/g, '\n');
             let changed = false;
@@ -146,7 +152,7 @@ jobs:
           fi
 
           if [ -f "android/app/proguard-rules.pro" ]; then
-            for CLS in SmsMonitorPlugin PaymentSmsReceiver PaymentMonitorForegroundService BootCompletedReceiver AdminNotificationHelper SyncQueueManager; do
+            for CLS in SmsMonitorPlugin PaymentSmsReceiver PaymentMonitorForegroundService PaymentMonitorRestartReceiver BootCompletedReceiver AdminNotificationHelper SyncQueueManager AutomationDatabase FirebaseRtdbClient OrderAlarmActivity NativeOrderAlarmPlayer; do
               grep -q "$CLS" android/app/proguard-rules.pro || echo "-keep class com.payverify.admin.$CLS { *; }" >> android/app/proguard-rules.pro
             done
           fi
@@ -178,13 +184,54 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 35 & Build Tools
+      - name: Configure Android SDK 35, Platform Tools & Build Tools
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found at $SDK_DIR"
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager binary not found under $SDK_DIR/cmdline-tools"
+            ls -la "$SDK_DIR" "$SDK_DIR/cmdline-tools" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Using Android SDK: $SDK_DIR"
+          echo "Using sdkmanager: $SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          # Accept all Android SDK licenses cleanly (disable pipefail so `yes` exit 141 never fails the step)
+          mkdir -p "$SDK_DIR/licenses"
+          (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1) || true
+
+          # Install SDK 35 / build-tools / platform-tools only if not already preinstalled
+          MISSING_PKGS=""
+          [ -d "$SDK_DIR/platform-tools" ] || MISSING_PKGS="$MISSING_PKGS platform-tools"
+          [ -d "$SDK_DIR/platforms/android-35" ] || MISSING_PKGS="$MISSING_PKGS platforms;android-35"
+          [ -d "$SDK_DIR/build-tools/35.0.0" ] || MISSING_PKGS="$MISSING_PKGS build-tools;35.0.0"
+
+          if [ -n "$MISSING_PKGS" ]; then
+            echo "Installing missing Android SDK packages:$MISSING_PKGS"
+            # shellcheck disable=SC2086
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" $MISSING_PKGS > /dev/null)
+          else
+            echo "Android SDK 35, build-tools 35.0.0, and platform-tools are already installed."
+          fi
+
+          # Double-check licenses directory and write android/local.properties
+          ls -la "$SDK_DIR/licenses"
+          mkdir -p android
+          echo "sdk.dir=$SDK_DIR" > android/local.properties
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
@@ -193,7 +240,32 @@ jobs:
 
       - name: Synchronize Capacitor Android assets
         working-directory: ${{ steps.locate.outputs.dir }}
-        run: npx cap sync android
+        run: |
+          rm -f capacitor.config.ts capacitor.config.js capacitor.config.mjs
+          npx cap sync android
+
+      - name: Restore persistent APK signing keystore (enables in-place updates)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: superx-admin-debug-keystore-v1
+
+      - name: Ensure stable keystore and bump versionCode
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=SUPER X Admin Panel,O=SuperX,C=BD"
+          fi
+          NEW_CODE=$((100 + ${{ github.run_number }}))
+          NEW_NAME="1.2.${{ github.run_number }}"
+          sed -i "s/versionCode [0-9]\+/versionCode ${NEW_CODE}/g" android/app/build.gradle
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${NEW_NAME}\"/g" android/app/build.gradle
+          echo "Configured APK versionCode=${NEW_CODE}, versionName=${NEW_NAME}"
 
       - name: Build Debug APK
         working-directory: ${{ steps.locate.outputs.dir }}/android
